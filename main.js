@@ -18,6 +18,7 @@ const {
 } = require("obsidian");
 
 const COMMAND_ID_INSERT_ALL = "insert-pdf-all-pages-as-images";
+const COMMAND_ID_INSERT_SELECTED = "insert-pdf-selected-pages-as-images";
 const BLANK_PAGE_INK_THRESHOLD = 0.0003;
 
 const DEFAULT_SETTINGS = {
@@ -123,6 +124,75 @@ class HotkeyCaptureModal extends Modal {
   }
 }
 
+class PageRangeInputModal extends Modal {
+  constructor(app, totalPages, initialValue, onResolve) {
+    super(app);
+    this.totalPages = totalPages;
+    this.initialValue = initialValue || "";
+    this.onResolve = onResolve;
+    this.hasResolved = false;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h3", { text: "삽입할 페이지 선택" });
+    contentEl.createEl("p", {
+      text: `예: 1,3,5-7 · 비워두면 전체 페이지를 삽입합니다. (총 ${this.totalPages}페이지)`,
+      cls: "setting-item-description"
+    });
+
+    const inputEl = contentEl.createEl("input", { type: "text" });
+    inputEl.addClass("prompt-input");
+    inputEl.placeholder = `1-${this.totalPages}`;
+    inputEl.value = this.initialValue;
+
+    const buttonRow = contentEl.createDiv({ cls: "modal-button-container" });
+    const submitButton = buttonRow.createEl("button", { text: "삽입" });
+    submitButton.addClass("mod-cta");
+    const cancelButton = buttonRow.createEl("button", { text: "취소" });
+
+    const submit = () => {
+      this.resolve(inputEl.value);
+      this.close();
+    };
+
+    submitButton.addEventListener("click", submit);
+    cancelButton.addEventListener("click", () => {
+      this.close();
+    });
+    inputEl.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        submit();
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        this.close();
+      }
+    });
+
+    window.setTimeout(() => {
+      inputEl.focus();
+      inputEl.select();
+    }, 0);
+  }
+
+  onClose() {
+    this.contentEl.empty();
+    if (!this.hasResolved) {
+      this.resolve(null);
+    }
+  }
+
+  resolve(value) {
+    if (this.hasResolved) return;
+    this.hasResolved = true;
+    this.onResolve(value);
+  }
+}
+
 class PdfSlideImageInserterPlugin extends Plugin {
   async onload() {
     try {
@@ -133,10 +203,19 @@ class PdfSlideImageInserterPlugin extends Plugin {
 
       this.addCommand({
         id: COMMAND_ID_INSERT_ALL,
-        name: "Insert PDF (All Pages as Images)",
+        name: "Insert PDF (Choose Pages as Images)",
         callback: () => {
-          this.logDebug("command invoked: Insert PDF (All Pages as Images)");
-          void this.runInsertAllPagesFromActiveEditor();
+          this.logDebug("command invoked: Insert PDF (Choose Pages as Images)");
+          void this.runInsertSelectedPagesFromActiveEditor();
+        }
+      });
+
+      this.addCommand({
+        id: COMMAND_ID_INSERT_SELECTED,
+        name: "Insert PDF (Selected Pages as Images)",
+        callback: () => {
+          this.logDebug("command invoked: Insert PDF (Selected Pages as Images)");
+          void this.runInsertSelectedPagesFromActiveEditor();
         }
       });
 
@@ -159,9 +238,9 @@ class PdfSlideImageInserterPlugin extends Plugin {
         }
       });
 
-      this.addRibbonIcon("image-file", "Insert PDF (All Pages as Images)", () => {
+      this.addRibbonIcon("image-file", "Insert PDF (Choose Pages as Images)", () => {
         this.logDebug("ribbon icon clicked");
-        void this.runInsertAllPagesFromActiveEditor();
+        void this.runInsertSelectedPagesFromActiveEditor();
       });
 
       this.addSettingTab(new PdfSlideImageInserterSettingTab(this.app, this));
@@ -243,9 +322,28 @@ class PdfSlideImageInserterPlugin extends Plugin {
     await this.runInsertAllPages(context);
   }
 
+  async runInsertSelectedPagesFromActiveEditor() {
+    const context = this.getActiveEditorContext();
+    if (!context) {
+      new Notice("활성화된 Markdown 편집기가 없습니다. 노트를 편집 모드로 연 뒤 다시 시도하세요.");
+      return;
+    }
+    await this.runInsertSelectedPages(context);
+  }
+
   async runInsertAllPages(context) {
-    this.logDebug("runInsertAllPages start", {
-      sourceFile: context?.file?.path
+    await this.runInsertPages(context, "all");
+  }
+
+  async runInsertSelectedPages(context) {
+    await this.runInsertPages(context, "selected");
+  }
+
+  async runInsertPages(context, selectionMode) {
+    const mode = selectionMode === "selected" ? "selected" : "all";
+    this.logDebug("runInsertPages start", {
+      sourceFile: context?.file?.path,
+      mode
     });
 
     if (this.isProcessing) {
@@ -254,7 +352,7 @@ class PdfSlideImageInserterPlugin extends Plugin {
     }
 
     const pdfFile = await this.pickPdfFromVault();
-    this.logDebug("pdf pick result", { selectedPath: pdfFile ? pdfFile.path : null });
+    this.logDebug("pdf pick result", { selectedPath: pdfFile ? pdfFile.path : null, mode });
     if (!pdfFile) {
       new Notice("PDF 선택이 취소되었습니다.");
       return;
@@ -276,35 +374,77 @@ class PdfSlideImageInserterPlugin extends Plugin {
         return;
       }
 
-      new Notice(`변환 시작: ${pdfFile.name} (${totalPages}페이지)`, 3500);
-      this.setStatus(`처리 중 0/${totalPages}`);
+      const targetPages =
+        mode === "selected"
+          ? await this.promptPageNumbers(totalPages)
+          : createSequentialPageNumbers(totalPages);
+      if (!targetPages || targetPages.length === 0) {
+        new Notice("페이지 선택이 취소되었습니다.");
+        return;
+      }
+
+      const targetCount = targetPages.length;
+      const pageLabel = mode === "selected" ? `${targetCount}/${totalPages}페이지 선택` : `${totalPages}페이지`;
+      this.logDebug("page selection resolved", {
+        mode,
+        totalPages,
+        targetCount,
+        pages: summarizePageNumbers(targetPages)
+      });
+
+      new Notice(`변환 시작: ${pdfFile.name} (${pageLabel})`, 3500);
+      this.setStatus(`처리 중 0/${targetCount}`);
 
       const insertedPaths = [];
       const failedPages = [];
 
-      for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
+      for (let index = 0; index < targetCount; index += 1) {
+        const pageNumber = targetPages[index];
         try {
-          let renderResult = await this.renderPageToPngBuffer(
-            pdfDocument,
-            pageNumber,
-            this.settings.renderDpi,
-            pdfjsLib
-          );
-          if (
-            this.settings.externalRenderFallbackMode === "force" &&
+          let renderResult = null;
+          let usedExternalAsPrimary = false;
+          const prefersExternalRender =
+            (this.settings.externalRenderFallbackMode === "auto" ||
+              this.settings.externalRenderFallbackMode === "force") &&
             externalRenderer &&
-            pdfAbsolutePath
-          ) {
-            const forced = await this.tryRenderPageWithExternalRenderer(
+            pdfAbsolutePath;
+
+          if (prefersExternalRender) {
+            const externalBuffer = await this.tryRenderPageWithExternalRenderer(
               externalRenderer,
               pdfAbsolutePath,
               pageNumber,
               this.settings.renderDpi
             );
-            if (forced) {
-              renderResult = { buffer: forced, qualityScore: 1, source: `${externalRenderer.tool}-force` };
+            if (externalBuffer) {
+              usedExternalAsPrimary = true;
+              renderResult = {
+                buffer: externalBuffer,
+                qualityScore: 1,
+                source:
+                  this.settings.externalRenderFallbackMode === "force"
+                    ? `${externalRenderer.tool}-force`
+                    : `${externalRenderer.tool}-auto-primary`
+              };
+              this.logDebug("external renderer used as primary page renderer", {
+                pageNumber,
+                tool: externalRenderer.tool,
+                mode: this.settings.externalRenderFallbackMode
+              });
             }
-          } else if (
+          }
+
+          if (!renderResult) {
+            renderResult = await this.renderPageToPngBuffer(
+              pdfDocument,
+              pageNumber,
+              this.settings.renderDpi,
+              pdfjsLib
+            );
+          }
+
+          if (
+            !usedExternalAsPrimary &&
             this.settings.externalRenderFallbackMode === "auto" &&
             externalRenderer &&
             pdfAbsolutePath &&
@@ -343,8 +483,9 @@ class PdfSlideImageInserterPlugin extends Plugin {
           failedPages.push(pageNumber);
         }
 
-        if (pageNumber === 1 || pageNumber === totalPages || pageNumber % 5 === 0) {
-          this.setStatus(`처리 중 ${pageNumber}/${totalPages}`);
+        const processedCount = index + 1;
+        if (processedCount === 1 || processedCount === targetCount || processedCount % 5 === 0) {
+          this.setStatus(`처리 중 ${processedCount}/${targetCount}`);
         }
         await yieldToUI();
       }
@@ -358,7 +499,7 @@ class PdfSlideImageInserterPlugin extends Plugin {
         failedPages.length > 0
           ? `, 실패 ${failedPages.length}페이지 (${failedPages.join(", ")})`
           : "";
-      new Notice(`삽입 완료: 성공 ${insertedPaths.length}/${totalPages}${failSummary}`, 9000);
+      new Notice(`삽입 완료: 성공 ${insertedPaths.length}/${targetCount}${failSummary}`, 9000);
     } catch (error) {
       console.error("[pdf-slide-image-inserter] fatal error:", error);
       new Notice(`PDF 처리 실패: ${error?.message || "알 수 없는 오류"}`, 8000);
@@ -373,6 +514,31 @@ class PdfSlideImageInserterPlugin extends Plugin {
       }
       this.setStatus("준비됨");
       this.isProcessing = false;
+    }
+  }
+
+  async promptPageNumbers(totalPages) {
+    let initialValue = "";
+    while (true) {
+      const rawInput = await new Promise((resolve) => {
+        const modal = new PageRangeInputModal(this.app, totalPages, initialValue, resolve);
+        modal.open();
+      });
+      if (rawInput === null) {
+        return null;
+      }
+
+      const normalized = String(rawInput || "").trim();
+      if (!normalized) {
+        return createSequentialPageNumbers(totalPages);
+      }
+
+      try {
+        return parsePageRangeInput(normalized, totalPages);
+      } catch (error) {
+        initialValue = normalized;
+        new Notice(`페이지 범위 오류: ${error?.message || "형식을 확인하세요."}`, 6000);
+      }
     }
   }
 
@@ -698,7 +864,7 @@ class PdfSlideImageInserterPlugin extends Plugin {
       hotkey: this.settings.quickHotkey
     });
     window.setTimeout(() => {
-      void this.runInsertAllPages(context);
+      void this.runInsertSelectedPages(context);
     }, 0);
   }
 
@@ -821,11 +987,11 @@ class PdfSlideImageInserterSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
-      .setName("External render fallback")
-      .setDesc("빈 페이지로 렌더되면 Poppler(pdftoppm/pdftocairo)로 보정합니다. Auto 권장.")
+      .setName("External render")
+      .setDesc("Auto는 Poppler(pdftoppm/pdftocairo)를 우선 사용하고, 실패할 때만 PDF.js로 돌아갑니다. Off는 PDF.js만 사용합니다.")
       .addDropdown((dropdown) => {
         dropdown
-          .addOption("auto", "Auto (빈 페이지 감지 시 외부 렌더)")
+          .addOption("auto", "Auto (외부 렌더 우선)")
           .addOption("force", "Force (항상 외부 렌더 우선)")
           .addOption("off", "Off (PDF.js만 사용)");
         dropdown.setValue(this.plugin.settings.externalRenderFallbackMode);
@@ -865,10 +1031,77 @@ class PdfSlideImageInserterSettingTab extends PluginSettingTab {
     });
 
     containerEl.createEl("p", {
-      text: "명령 ID: Insert PDF (All Pages as Images). 설정한 단축키로 즉시 실행됩니다.",
+      text: "명령 ID: Insert PDF (Choose Pages as Images), Insert PDF (Selected Pages as Images). 설정한 단축키와 리본 버튼은 페이지 입력창을 먼저 엽니다.",
       cls: "setting-item-description"
     });
   }
+}
+
+function createSequentialPageNumbers(totalPages) {
+  const total = clampNumber(totalPages, 1, 99999, 1);
+  return Array.from({ length: total }, (_value, index) => index + 1);
+}
+
+function parsePageRangeInput(input, totalPages) {
+  const normalized = String(input || "").trim();
+  if (!normalized) {
+    return createSequentialPageNumbers(totalPages);
+  }
+
+  const selectedPages = new Set();
+  const segments = normalized
+    .split(",")
+    .map((segment) => segment.trim())
+    .filter(Boolean);
+
+  if (segments.length === 0) {
+    throw new Error("페이지 번호를 입력하세요.");
+  }
+
+  for (const segment of segments) {
+    const singleMatch = segment.match(/^\d+$/);
+    if (singleMatch) {
+      const pageNumber = Number.parseInt(segment, 10);
+      validatePageNumber(pageNumber, totalPages);
+      selectedPages.add(pageNumber);
+      continue;
+    }
+
+    const rangeMatch = segment.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (!rangeMatch) {
+      throw new Error(`지원하지 않는 형식입니다: ${segment}`);
+    }
+
+    const startPage = Number.parseInt(rangeMatch[1], 10);
+    const endPage = Number.parseInt(rangeMatch[2], 10);
+    validatePageNumber(startPage, totalPages);
+    validatePageNumber(endPage, totalPages);
+    if (startPage > endPage) {
+      throw new Error(`범위 시작이 끝보다 클 수 없습니다: ${segment}`);
+    }
+
+    for (let pageNumber = startPage; pageNumber <= endPage; pageNumber += 1) {
+      selectedPages.add(pageNumber);
+    }
+  }
+
+  return [...selectedPages].sort((a, b) => a - b);
+}
+
+function validatePageNumber(pageNumber, totalPages) {
+  if (!Number.isInteger(pageNumber) || pageNumber < 1 || pageNumber > totalPages) {
+    throw new Error(`페이지는 1-${totalPages} 범위여야 합니다: ${pageNumber}`);
+  }
+}
+
+function summarizePageNumbers(pageNumbers) {
+  if (!Array.isArray(pageNumbers) || pageNumbers.length === 0) {
+    return "";
+  }
+  if (pageNumbers.length <= 12) {
+    return pageNumbers.join(", ");
+  }
+  return `${pageNumbers.slice(0, 12).join(", ")} ... (${pageNumbers.length} pages)`;
 }
 
 function sanitizeFileName(name) {
