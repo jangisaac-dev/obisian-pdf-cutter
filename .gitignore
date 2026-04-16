@@ -1,3 +1,9 @@
 test-artifacts/
 .DS_Store
 data.json
+.obsidian/
+.vscode/
+.idea/
+.hotreload
+workspace.json
+workspace-mobile.json

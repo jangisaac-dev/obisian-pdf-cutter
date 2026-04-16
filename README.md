@@ -14,6 +14,7 @@ Vault 안의 PDF 파일을 선택하면 **모든 페이지를 PNG 이미지로 �
 ## 설정
 
 - `Render DPI`: 이미지 품질(기본 300)
+- `Parallel render count`: 동시에 처리할 페이지 수(기본 2, 범위 1~8)
 - `Save subfolder`: 비워두면 Obsidian 기본 첨부 폴더 규칙 사용, 값을 입력하면 현재 노트 폴더 기준 `입력폴더/PDF파일명/` 하위에 저장
 - `Filename pattern`: `{pdfBase}`, `{page}`, `{page3}` 토큰 지원
 - `Blank line between images`: 이미지 사이 빈 줄 삽입 여부(기본 켜짐)
