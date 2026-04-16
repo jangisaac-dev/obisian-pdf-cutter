@@ -20,9 +20,13 @@ const {
 const COMMAND_ID_INSERT_ALL = "insert-pdf-all-pages-as-images";
 const COMMAND_ID_INSERT_SELECTED = "insert-pdf-selected-pages-as-images";
 const BLANK_PAGE_INK_THRESHOLD = 0.0003;
+const DEFAULT_PARALLEL_RENDER_COUNT = 2;
+const MIN_PARALLEL_RENDER_COUNT = 1;
+const MAX_PARALLEL_RENDER_COUNT = 8;
 
 const DEFAULT_SETTINGS = {
   renderDpi: 300,
+  parallelRenderCount: DEFAULT_PARALLEL_RENDER_COUNT,
   fileNamePattern: "{pdfBase}-p{page3}.png",
   insertBlankLineBetweenImages: true,
   saveSubfolder: "",
@@ -231,6 +235,7 @@ class PdfSlideImageInserterPlugin extends Plugin {
             hasEditorContext: Boolean(context),
             saveSubfolder: this.settings.saveSubfolder,
             renderDpi: this.settings.renderDpi,
+            parallelRenderCount: this.settings.parallelRenderCount,
             renderIntent: this.settings.renderIntent,
             externalRenderFallbackMode: this.settings.externalRenderFallbackMode,
             compatibilityRenderMode: this.settings.compatibilityRenderMode
@@ -279,6 +284,7 @@ class PdfSlideImageInserterPlugin extends Plugin {
     }
     this.settings = Object.assign({}, DEFAULT_SETTINGS, loaded || {});
     this.settings.renderDpi = clampNumber(this.settings.renderDpi, 72, 600, DEFAULT_SETTINGS.renderDpi);
+    this.settings.parallelRenderCount = normalizeParallelRenderCount(this.settings.parallelRenderCount);
     this.settings.fileNamePattern = normalizePattern(this.settings.fileNamePattern);
     this.settings.saveSubfolder = normalizeFolder(this.settings.saveSubfolder);
     this.settings.quickHotkey = normalizeHotkeyInput(this.settings.quickHotkey);
@@ -395,100 +401,36 @@ class PdfSlideImageInserterPlugin extends Plugin {
       new Notice(`변환 시작: ${pdfFile.name} (${pageLabel})`, 3500);
       this.setStatus(`처리 중 0/${targetCount}`);
 
-      const insertedPaths = [];
-      const failedPages = [];
-
-      for (let index = 0; index < targetCount; index += 1) {
-        const pageNumber = targetPages[index];
-        try {
-          let renderResult = null;
-          let usedExternalAsPrimary = false;
-          const prefersExternalRender =
-            (this.settings.externalRenderFallbackMode === "auto" ||
-              this.settings.externalRenderFallbackMode === "force") &&
-            externalRenderer &&
-            pdfAbsolutePath;
-
-          if (prefersExternalRender) {
-            const externalBuffer = await this.tryRenderPageWithExternalRenderer(
-              externalRenderer,
-              pdfAbsolutePath,
-              pageNumber,
-              this.settings.renderDpi
-            );
-            if (externalBuffer) {
-              usedExternalAsPrimary = true;
-              renderResult = {
-                buffer: externalBuffer,
-                qualityScore: 1,
-                source:
-                  this.settings.externalRenderFallbackMode === "force"
-                    ? `${externalRenderer.tool}-force`
-                    : `${externalRenderer.tool}-auto-primary`
-              };
-              this.logDebug("external renderer used as primary page renderer", {
-                pageNumber,
-                tool: externalRenderer.tool,
-                mode: this.settings.externalRenderFallbackMode
-              });
-            }
-          }
-
-          if (!renderResult) {
-            renderResult = await this.renderPageToPngBuffer(
+      const plannedSaveTargets = this.planSaveTargets(targetPages, pdfFile.basename, context.file.path);
+      let processedCount = 0;
+      const pageResults = await mapWithConcurrency(
+        plannedSaveTargets,
+        this.settings.parallelRenderCount,
+        async (plannedPage) => {
+          try {
+            const created = await this.renderAndSavePage(
+              plannedPage,
               pdfDocument,
-              pageNumber,
-              this.settings.renderDpi,
-              pdfjsLib
-            );
-          }
-
-          if (
-            !usedExternalAsPrimary &&
-            this.settings.externalRenderFallbackMode === "auto" &&
-            externalRenderer &&
-            pdfAbsolutePath &&
-            shouldUseExternalRenderFallback(renderResult)
-          ) {
-            const fallback = await this.tryRenderPageWithExternalRenderer(
+              pdfjsLib,
               externalRenderer,
-              pdfAbsolutePath,
-              pageNumber,
-              this.settings.renderDpi
+              pdfAbsolutePath
             );
-            if (fallback) {
-              this.logDebug("external renderer used for auto fallback page", {
-                pageNumber,
-                pdfjsCoverage: Number(renderResult.qualityScore.toFixed(6)),
-                textChars: renderResult.textStats?.charCount || 0,
-                textItems: renderResult.textStats?.itemCount || 0,
-                tool: externalRenderer.tool
-              });
-              renderResult = {
-                buffer: fallback,
-                qualityScore: 1,
-                source: `${externalRenderer.tool}-auto`
-              };
+            return { pageNumber: plannedPage.pageNumber, path: created.path, failed: false };
+          } catch (error) {
+            console.error("[pdf-slide-image-inserter] page failed:", plannedPage.pageNumber, error);
+            return { pageNumber: plannedPage.pageNumber, path: null, failed: true };
+          } finally {
+            processedCount += 1;
+            if (processedCount === 1 || processedCount === targetCount || processedCount % 5 === 0) {
+              this.setStatus(`처리 중 ${processedCount}/${targetCount}`);
             }
+            await yieldToUI();
           }
-
-          const pngBuffer = renderResult.buffer;
-          const fileName = this.buildOutputFileName(pdfFile.basename, pageNumber);
-          const savePath = await this.resolveSavePath(fileName, context.file.path, pdfFile.basename);
-          await this.ensureParentFolders(savePath);
-          const created = await this.app.vault.createBinary(savePath, pngBuffer);
-          insertedPaths.push(created.path);
-        } catch (error) {
-          console.error("[pdf-slide-image-inserter] page failed:", pageNumber, error);
-          failedPages.push(pageNumber);
         }
+      );
 
-        const processedCount = index + 1;
-        if (processedCount === 1 || processedCount === targetCount || processedCount % 5 === 0) {
-          this.setStatus(`처리 중 ${processedCount}/${targetCount}`);
-        }
-        await yieldToUI();
-      }
+      const insertedPaths = pageResults.filter((result) => !result.failed && result.path).map((result) => result.path);
+      const failedPages = pageResults.filter((result) => result.failed).map((result) => result.pageNumber);
 
       if (insertedPaths.length > 0) {
         const markdown = buildEmbedMarkdown(insertedPaths, this.settings.insertBlankLineBetweenImages);
@@ -772,6 +714,108 @@ class PdfSlideImageInserterPlugin extends Plugin {
     }
   }
 
+  planSaveTargets(pageNumbers, pdfBaseName, sourcePath) {
+    const requestedTargets = pageNumbers.map((pageNumber) => {
+      const fileName = this.buildOutputFileName(pdfBaseName, pageNumber);
+      return {
+        pageNumber,
+        requestedPath: this.buildRequestedSavePath(fileName, sourcePath, pdfBaseName)
+      };
+    });
+
+    return reserveUniquePaths(requestedTargets, (candidate) => Boolean(this.app.vault.getAbstractFileByPath(candidate)));
+  }
+
+  buildRequestedSavePath(fileName, sourcePath, pdfBaseName) {
+    const subfolder = normalizeFolder(this.settings.saveSubfolder);
+    if (!subfolder) {
+      return this.app.fileManager.getAvailablePathForAttachment(fileName, sourcePath);
+    }
+
+    const sourceDir = getParentFolderPath(sourcePath);
+    const safePdfFolder = sanitizeFileName(pdfBaseName || "pdf");
+    const targetFolderBase = sourceDir ? `${sourceDir}/${subfolder}` : subfolder;
+    const targetFolder = `${targetFolderBase}/${safePdfFolder}`;
+    return `${targetFolder}/${fileName}`;
+  }
+
+  async renderAndSavePage(plannedPage, pdfDocument, pdfjsLib, externalRenderer, pdfAbsolutePath) {
+    const pageNumber = plannedPage.pageNumber;
+    let renderResult = null;
+    let usedExternalAsPrimary = false;
+    const prefersExternalRender =
+      (this.settings.externalRenderFallbackMode === "auto" ||
+        this.settings.externalRenderFallbackMode === "force") &&
+      externalRenderer &&
+      pdfAbsolutePath;
+
+    if (prefersExternalRender) {
+      const externalBuffer = await this.tryRenderPageWithExternalRenderer(
+        externalRenderer,
+        pdfAbsolutePath,
+        pageNumber,
+        this.settings.renderDpi
+      );
+      if (externalBuffer) {
+        usedExternalAsPrimary = true;
+        renderResult = {
+          buffer: externalBuffer,
+          qualityScore: 1,
+          source:
+            this.settings.externalRenderFallbackMode === "force"
+              ? `${externalRenderer.tool}-force`
+              : `${externalRenderer.tool}-auto-primary`
+        };
+        this.logDebug("external renderer used as primary page renderer", {
+          pageNumber,
+          tool: externalRenderer.tool,
+          mode: this.settings.externalRenderFallbackMode
+        });
+      }
+    }
+
+    if (!renderResult) {
+      renderResult = await this.renderPageToPngBuffer(
+        pdfDocument,
+        pageNumber,
+        this.settings.renderDpi,
+        pdfjsLib
+      );
+    }
+
+    if (
+      !usedExternalAsPrimary &&
+      this.settings.externalRenderFallbackMode === "auto" &&
+      externalRenderer &&
+      pdfAbsolutePath &&
+      shouldUseExternalRenderFallback(renderResult)
+    ) {
+      const fallback = await this.tryRenderPageWithExternalRenderer(
+        externalRenderer,
+        pdfAbsolutePath,
+        pageNumber,
+        this.settings.renderDpi
+      );
+      if (fallback) {
+        this.logDebug("external renderer used for auto fallback page", {
+          pageNumber,
+          pdfjsCoverage: Number(renderResult.qualityScore.toFixed(6)),
+          textChars: renderResult.textStats?.charCount || 0,
+          textItems: renderResult.textStats?.itemCount || 0,
+          tool: externalRenderer.tool
+        });
+        renderResult = {
+          buffer: fallback,
+          qualityScore: 1,
+          source: `${externalRenderer.tool}-auto`
+        };
+      }
+    }
+
+    await this.ensureParentFolders(plannedPage.savePath);
+    return this.app.vault.createBinary(plannedPage.savePath, renderResult.buffer);
+  }
+
   buildOutputFileName(pdfBaseName, pageNumber) {
     const safePdfBase = sanitizeFileName(pdfBaseName || "pdf");
     const pageRaw = String(pageNumber);
@@ -790,18 +834,7 @@ class PdfSlideImageInserterPlugin extends Plugin {
   }
 
   async resolveSavePath(fileName, sourcePath, pdfBaseName) {
-    const subfolder = normalizeFolder(this.settings.saveSubfolder);
-    if (!subfolder) {
-      // Follow Obsidian attachment setting when no subfolder is explicitly set.
-      return this.app.fileManager.getAvailablePathForAttachment(fileName, sourcePath);
-    }
-
-    // When subfolder is set, save relative to the current note's folder.
-    const sourceDir = getParentFolderPath(sourcePath);
-    const safePdfFolder = sanitizeFileName(pdfBaseName || "pdf");
-    const targetFolderBase = sourceDir ? `${sourceDir}/${subfolder}` : subfolder;
-    const targetFolder = `${targetFolderBase}/${safePdfFolder}`;
-    const requestedPath = `${targetFolder}/${fileName}`;
+    const requestedPath = this.buildRequestedSavePath(fileName, sourcePath, pdfBaseName);
     return this.makeUniqueVaultPath(requestedPath);
   }
 
@@ -835,7 +868,14 @@ class PdfSlideImageInserterPlugin extends Plugin {
       currentPath = currentPath ? `${currentPath}/${part}` : part;
       const existing = this.app.vault.getAbstractFileByPath(currentPath);
       if (!existing) {
-        await this.app.vault.createFolder(currentPath);
+        try {
+          await this.app.vault.createFolder(currentPath);
+        } catch (error) {
+          const racedExisting = this.app.vault.getAbstractFileByPath(currentPath);
+          if (!racedExisting || typeof racedExisting.children === "undefined") {
+            throw error;
+          }
+        }
         continue;
       }
       if (typeof existing.children === "undefined") {
@@ -908,6 +948,18 @@ class PdfSlideImageInserterSettingTab extends PluginSettingTab {
         text.onChange(async (value) => {
           const parsed = Number.parseInt(value, 10);
           this.plugin.settings.renderDpi = clampNumber(parsed, 72, 600, DEFAULT_SETTINGS.renderDpi);
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("Parallel render count")
+      .setDesc(`동시에 처리할 페이지 수(${MIN_PARALLEL_RENDER_COUNT}~${MAX_PARALLEL_RENDER_COUNT}). 값이 클수록 빨라질 수 있지만 시스템 부하도 함께 증가합니다.`)
+      .addText((text) => {
+        text.setPlaceholder(String(DEFAULT_SETTINGS.parallelRenderCount));
+        text.setValue(String(this.plugin.settings.parallelRenderCount));
+        text.onChange(async (value) => {
+          this.plugin.settings.parallelRenderCount = normalizeParallelRenderCount(value);
           await this.plugin.saveSettings();
         });
       });
@@ -1121,6 +1173,67 @@ function normalizeFolder(folder) {
 function normalizePattern(pattern) {
   const value = String(pattern || "").trim();
   return value.length > 0 ? value : DEFAULT_SETTINGS.fileNamePattern;
+}
+
+function normalizeParallelRenderCount(value) {
+  const numeric = Number.parseInt(String(value ?? "").trim(), 10);
+  if (!Number.isFinite(numeric)) {
+    return DEFAULT_PARALLEL_RENDER_COUNT;
+  }
+
+  return Math.min(MAX_PARALLEL_RENDER_COUNT, Math.max(MIN_PARALLEL_RENDER_COUNT, numeric));
+}
+
+function reserveUniquePaths(entries, pathExists) {
+  const exists = typeof pathExists === "function" ? pathExists : () => false;
+  const reserved = new Set();
+
+  return entries.map((entry) => {
+    const savePath = makeUniquePath(entry.requestedPath, reserved, exists);
+    reserved.add(savePath);
+    return Object.assign({}, entry, { savePath });
+  });
+}
+
+function makeUniquePath(requestedPath, reserved, pathExists) {
+  const normalizedPath = String(requestedPath || "").trim();
+  if (!normalizedPath) throw new Error("저장 경로가 비어 있습니다.");
+  if (!reserved.has(normalizedPath) && !pathExists(normalizedPath)) return normalizedPath;
+
+  const slashIdx = normalizedPath.lastIndexOf("/");
+  const dotIdx = normalizedPath.lastIndexOf(".");
+  const hasExt = dotIdx > slashIdx;
+  const base = hasExt ? normalizedPath.slice(0, dotIdx) : normalizedPath;
+  const ext = hasExt ? normalizedPath.slice(dotIdx) : "";
+
+  for (let i = 1; i <= 9999; i += 1) {
+    const candidate = `${base} ${i}${ext}`;
+    if (!reserved.has(candidate) && !pathExists(candidate)) {
+      return candidate;
+    }
+  }
+
+  throw new Error(`파일명 중복을 해소할 수 없습니다: ${normalizedPath}`);
+}
+
+async function mapWithConcurrency(items, concurrency, mapper) {
+  const list = Array.isArray(items) ? items : [];
+  const limit = Math.max(1, Number.isFinite(concurrency) ? Math.floor(concurrency) : 1);
+  const results = new Array(list.length);
+  let nextIndex = 0;
+
+  async function worker() {
+    while (true) {
+      const currentIndex = nextIndex;
+      nextIndex += 1;
+      if (currentIndex >= list.length) return;
+      results[currentIndex] = await mapper(list[currentIndex], currentIndex);
+    }
+  }
+
+  const workerCount = Math.min(limit, list.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return results;
 }
 
 function normalizeRenderIntent(intent) {
@@ -1584,3 +1697,9 @@ function formatHotkeyForDisplay(spec) {
 }
 
 module.exports = PdfSlideImageInserterPlugin;
+module.exports.__test__ = {
+  DEFAULT_PARALLEL_RENDER_COUNT,
+  mapWithConcurrency,
+  normalizeParallelRenderCount,
+  reserveUniquePaths
+};
